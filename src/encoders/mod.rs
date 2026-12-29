@@ -9,4 +9,6 @@ pub mod opus_encoder;
 pub mod rgba_image_encoder;
 #[cfg(feature = "vaapi")]
 pub mod vaapi_encoder;
+#[cfg(feature = "vaapi")]
+mod vaapi_vpp;
 pub mod video;

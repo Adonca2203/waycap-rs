@@ -76,11 +76,20 @@ where
         let controls = Arc::clone(&capture.controls);
 
         let handle = std::thread::spawn(move || -> Result<()> {
-            encoder.as_ref().lock().unwrap().thread_setup()?;
+            if let Err(e) = encoder.as_ref().lock().unwrap().thread_setup() {
+                log::error!("Video processing thread setup failed: {e:?}");
+                return Err(e);
+            }
 
             let ret = default_processing_loop(input, controls, Arc::clone(&encoder));
+            if let Err(ref e) = ret {
+                log::error!("Video processing thread exiting due to error: {e:?}");
+            }
 
-            encoder.as_ref().lock().unwrap().thread_teardown()?;
+            if let Err(e) = encoder.as_ref().lock().unwrap().thread_teardown() {
+                log::error!("Video processing thread teardown failed: {e:?}");
+                return Err(e);
+            }
             ret
         });
         capture.worker_handles.push(handle);
