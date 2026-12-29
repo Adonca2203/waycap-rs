@@ -1,5 +1,3 @@
-use std::ptr::null_mut;
-
 use crate::{
     encoders::video::{PipewireSPA, ProcessingThread, VideoEncoder},
     types::{
@@ -14,15 +12,31 @@ use drm_fourcc::DrmFourcc;
 use ffmpeg_next::{
     self as ffmpeg,
     ffi::{
-        av_buffer_create, av_buffer_default_free, av_buffer_ref, av_buffer_unref,
-        av_hwframe_ctx_init, AVDRMFrameDescriptor, AVHWDeviceContext, AVHWFramesContext,
-        AVPixelFormat,
+        av_buffer_ref, av_buffer_unref, av_hwframe_ctx_init, av_hwframe_get_buffer,
+        AVHWDeviceContext, AVHWFramesContext, AVPixelFormat,
     },
     Rational,
 };
 use pipewire as pw;
 
-use super::video::{create_hw_device, create_hw_frame_ctx, GOP_SIZE};
+use super::{
+    vaapi_vpp::{AVVAAPIDeviceContext, VppProcessor, VA_FOURCC_BGRA},
+    video::{create_hw_device, create_hw_frame_ctx, GOP_SIZE},
+};
+
+/// Maps the capture pixel format (one of the formats offered in [`VaapiEncoder::get_spa_definition`])
+/// to the DRM and VA fourccs needed to import the captured DMA-BUF.
+fn drm_and_va_fourcc(format: pw::spa::param::video::VideoFormat) -> Result<(u32, u32)> {
+    use pw::spa::param::video::VideoFormat;
+
+    if format == VideoFormat::BGRA {
+        Ok((DrmFourcc::Argb8888 as u32, VA_FOURCC_BGRA))
+    } else {
+        Err(WaycapError::Encoding(format!(
+            "Vaapi capture format {format:?} has no single-plane VA-API import mapping"
+        )))
+    }
+}
 
 /// Encoder which encodes frames using Vaapi
 pub struct VaapiEncoder {
@@ -33,72 +47,55 @@ pub struct VaapiEncoder {
     quality: QualityPreset,
     encoded_frame_recv: Option<Receiver<EncodedVideoFrame>>,
     encoded_frame_sender: Sender<EncodedVideoFrame>,
-    filter_graph: Option<ffmpeg::filter::Graph>,
+    vpp: Option<VppProcessor>,
 }
 
 impl ProcessingThread for VaapiEncoder {
     fn process(&mut self, frame: RawVideoFrame) -> Result<()> {
         if let Some(ref mut encoder) = self.encoder {
             if let Some(fd) = frame.dmabuf_fd {
-                let mut drm_frame = ffmpeg::util::frame::Video::new(
-                    ffmpeg_next::format::Pixel::DRM_PRIME,
+                let vpp = self.vpp.as_ref().ok_or_else(|| {
+                    WaycapError::Encoding("Vaapi VPP not initialized".to_string())
+                })?;
+
+                let (drm_fourcc, va_fourcc) = drm_and_va_fourcc(frame.format)?;
+
+                let mut nv12_frame = ffmpeg::util::frame::Video::new(
+                    ffmpeg_next::format::Pixel::VAAPI,
                     encoder.width(),
                     encoder.height(),
                 );
+
                 unsafe {
-                    // Create DRM descriptor that points to the DMA buffer
-                    let drm_desc =
-                        Box::into_raw(Box::new(std::mem::zeroed::<AVDRMFrameDescriptor>()));
-
-                    (*drm_desc).nb_objects = 1;
-                    (*drm_desc).objects[0].fd = fd;
-                    (*drm_desc).objects[0].size = 0;
-                    (*drm_desc).objects[0].format_modifier = 0;
-
-                    (*drm_desc).nb_layers = 1;
-                    (*drm_desc).layers[0].format = DrmFourcc::Argb8888 as u32;
-                    (*drm_desc).layers[0].nb_planes = 1;
-                    (*drm_desc).layers[0].planes[0].object_index = 0;
-                    (*drm_desc).layers[0].planes[0].offset = frame.offset as isize;
-                    (*drm_desc).layers[0].planes[0].pitch = frame.stride as isize;
-
-                    // Attach descriptor to frame
-                    (*drm_frame.as_mut_ptr()).data[0] = drm_desc as *mut u8;
-                    (*drm_frame.as_mut_ptr()).buf[0] = av_buffer_create(
-                        drm_desc as *mut u8,
-                        std::mem::size_of::<AVDRMFrameDescriptor>(),
-                        Some(av_buffer_default_free),
-                        null_mut(),
+                    let ret = av_hwframe_get_buffer(
+                        (*encoder.as_ptr()).hw_frames_ctx,
+                        nv12_frame.as_mut_ptr(),
                         0,
                     );
-
-                    (*drm_frame.as_mut_ptr()).hw_frames_ctx =
-                        av_buffer_ref((*encoder.as_ptr()).hw_frames_ctx);
+                    if ret < 0 {
+                        return Err(WaycapError::Encoding(format!(
+                            "Failed to allocate vaapi frame buffer: {ret}"
+                        )));
+                    }
                 }
 
-                drm_frame.set_pts(Some(frame.timestamp));
-                self.filter_graph
-                    .as_mut()
-                    .unwrap()
-                    .get("in")
-                    .unwrap()
-                    .source()
-                    .add(&drm_frame)
-                    .unwrap();
+                // ffmpeg's VA-API hwaccel stores the VASurfaceID directly in the data[3] slot.
+                let dst_surface = unsafe { (*nv12_frame.as_ptr()).data[3] as usize as u32 };
 
-                let mut filtered = ffmpeg::util::frame::Video::empty();
-                if self
-                    .filter_graph
-                    .as_mut()
-                    .unwrap()
-                    .get("out")
-                    .unwrap()
-                    .sink()
-                    .frame(&mut filtered)
-                    .is_ok()
-                {
-                    encoder.send_frame(&filtered)?;
-                }
+                vpp.convert(
+                    fd,
+                    drm_fourcc,
+                    va_fourcc,
+                    frame.dimensions.width,
+                    frame.dimensions.height,
+                    frame.offset,
+                    frame.stride as u32,
+                    frame.modifier,
+                    dst_surface,
+                )?;
+
+                nv12_frame.set_pts(Some(frame.timestamp));
+                encoder.send_frame(&nv12_frame)?;
             }
 
             let mut packet = ffmpeg::codec::packet::Packet::empty();
@@ -133,42 +130,25 @@ impl VideoEncoder for VaapiEncoder {
         self.drop_processor();
         let new_encoder =
             Self::create_encoder(self.width, self.height, &self.encoder_name, &self.quality)?;
-
-        let new_filter_graph = Self::create_filter_graph(&new_encoder, self.width, self.height)?;
+        let new_vpp = Self::create_vpp(&new_encoder, self.width, self.height)?;
 
         self.encoder = Some(new_encoder);
-        self.filter_graph = Some(new_filter_graph);
+        self.vpp = Some(new_vpp);
         Ok(())
     }
 
     fn drop_processor(&mut self) {
+        self.vpp.take();
         self.encoder.take();
-        self.filter_graph.take();
     }
 
     fn output(&mut self) -> Option<Receiver<EncodedVideoFrame>> {
         self.encoded_frame_recv.clone()
     }
 
-    /// Drain the filter graph and encoder of any remaining frames it is processing
+    /// Drain the encoder of any remaining frames it is processing
     fn drain(&mut self) -> Result<()> {
         if let Some(ref mut encoder) = self.encoder {
-            // Drain the filter graph
-            let mut filtered = ffmpeg::util::frame::Video::empty();
-            while self
-                .filter_graph
-                .as_mut()
-                .unwrap()
-                .get("out")
-                .unwrap()
-                .sink()
-                .frame(&mut filtered)
-                .is_ok()
-            {
-                encoder.send_frame(&filtered)?;
-            }
-
-            // Drain encoder
             encoder.send_eof()?;
             let mut packet = ffmpeg::codec::packet::Packet::empty();
             while encoder.receive_packet(&mut packet).is_ok() {} // Discard these frames
@@ -244,10 +224,10 @@ impl VaapiEncoder {
     pub(crate) fn new(width: u32, height: u32, quality: QualityPreset) -> Result<Self> {
         let encoder_name = "h264_vaapi";
         let encoder = Self::create_encoder(width, height, encoder_name, &quality)?;
+        let vpp = Some(Self::create_vpp(&encoder, width, height)?);
 
         let (frame_tx, frame_rx): (Sender<EncodedVideoFrame>, Receiver<EncodedVideoFrame>) =
             bounded(10);
-        let filter_graph = Some(Self::create_filter_graph(&encoder, width, height)?);
 
         Ok(Self {
             encoder: Some(encoder),
@@ -257,7 +237,7 @@ impl VaapiEncoder {
             quality,
             encoded_frame_recv: Some(frame_rx),
             encoded_frame_sender: frame_tx,
-            filter_graph,
+            vpp,
         })
     }
 
@@ -291,9 +271,7 @@ impl VaapiEncoder {
             hw_frame_context.format = encoder_ctx.format().into();
             hw_frame_context.device_ref = av_buffer_ref(vaapi_device);
             hw_frame_context.device_ctx = (*vaapi_device).data as *mut AVHWDeviceContext;
-            // Decides buffer size if we do not pop frame from the encoder we cannot
-            // keep pushing. Smaller better as we reserve less GPU memory
-            hw_frame_context.initial_pool_size = 2;
+            hw_frame_context.initial_pool_size = 8;
 
             let err = av_hwframe_ctx_init(frame_ctx);
             if err < 0 {
@@ -346,45 +324,18 @@ impl VaapiEncoder {
         opts
     }
 
-    fn create_filter_graph(
+    fn create_vpp(
         encoder: &ffmpeg::codec::encoder::Video,
         width: u32,
         height: u32,
-    ) -> Result<ffmpeg::filter::Graph> {
-        let mut graph = ffmpeg::filter::Graph::new();
-
-        let args = format!("video_size={width}x{height}:pix_fmt=bgra:time_base=1/1000000",);
-
-        let mut input = graph.add(&ffmpeg::filter::find("buffer").unwrap(), "in", &args)?;
-
-        let mut hwmap = graph.add(
-            &ffmpeg::filter::find("hwmap").unwrap(),
-            "hwmap",
-            "mode=read+write:derive_device=vaapi",
-        )?;
-
-        let scale_args = format!("w={width}:h={height}:format=nv12:out_range=tv");
-        let mut scale = graph.add(
-            &ffmpeg::filter::find("scale_vaapi").unwrap(),
-            "scale",
-            &scale_args,
-        )?;
-
-        let mut out = graph.add(&ffmpeg::filter::find("buffersink").unwrap(), "out", "")?;
-        unsafe {
-            let dev = (*encoder.as_ptr()).hw_device_ctx;
-
-            (*hwmap.as_mut_ptr()).hw_device_ctx = av_buffer_ref(dev);
-        }
-
-        input.link(0, &mut hwmap, 0);
-        hwmap.link(0, &mut scale, 0);
-        scale.link(0, &mut out, 0);
-
-        graph.validate()?;
-        log::trace!("VAAPI Graph\n{}", graph.dump());
-
-        Ok(graph)
+    ) -> Result<VppProcessor> {
+        let display = unsafe {
+            let hw_device_ctx = (*encoder.as_ptr()).hw_device_ctx;
+            let device_ctx = (*hw_device_ctx).data as *mut AVHWDeviceContext;
+            let vaapi_ctx = (*device_ctx).hwctx as *mut AVVAAPIDeviceContext;
+            (*vaapi_ctx).display
+        };
+        VppProcessor::new(display, width, height)
     }
 }
 
