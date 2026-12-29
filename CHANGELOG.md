@@ -80,7 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Made time unit public
 
-## [3.0.0] - TBD
+## [3.0.0] - 2025-08-07
 ### Breaking Changes
 - Encoding backends are now opt-in via Cargo feature flags instead of always compiled
   - `vaapi` — Intel/AMD VAAPI encoding (enabled by default)
@@ -95,3 +95,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - XDG portal restore token support — on subsequent launches the screen-recording permission prompt is skipped
   - `CaptureBuilder::with_restore_token(token)` — pass a token saved from a previous session
   - `Capture::restore_token` — read the token returned by the portal after a successful start and persist it for next time
+
+## [3.0.1] - 2026-08-09
+### Fixed
+- `build.rs` was missing config for non-nvidia builds (#35)
+- Opus encoder now chunks audio frames by channel count, fixing incorrect frame sizing
+
+### Changed
+- Tracks the official `pipewire` 0.10.0 crate instead of the `metas` branch git fork
+- Bumped `ffmpeg-next` to 9.0.0
+
+## [3.0.2] - 2026-12-29
+### Changed
+- Replaced the VAAPI filter graph with direct FFI/VPP calls for importing and converting DMA-BUF frames, removing the filtergraph dependency from the VAAPI encoding path
+- Video processing thread setup/teardown failures are now logged before propagating the error
